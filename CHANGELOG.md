@@ -1,0 +1,14 @@
+# Changelog
+
+## 1.0.0 (2026-12-15)
+
+First public release.
+
+- Battery percentage in the tray, as a number or a battery icon.
+- Shows when the mouse is charging on the dock or by cable. Notifies you when you dock it, when it's full and when it's low.
+- Lighting for the mouse and the dock: on/off, 9 preset colours, spectrum cycling, any custom colour and brightness.
+- Lighting and the auto-sleep timer are saved on the mouse and dock themselves.
+- Windows 11 flyout with acrylic, light and dark mode, and your Windows accent colour (or Razer green).
+- Settings: start with Windows, notifications, low-battery level, auto-sleep, accent colour, tray icon style.
+- Warns you when Razer Synapse is running, because it can override the lighting.
+- Built for near-zero resource use: no polling while the mouse is away or the screen is off, Windows Efficiency mode when idle, about 2.7 MB of memory.
