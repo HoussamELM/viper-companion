@@ -22,7 +22,7 @@ See your battery and how long it will last, change the lighting, DPI and polling
 - 🔔 **Low battery alerts** so you know to put it on the dock before it dies.
 - 🎨 **Lighting for the mouse and the dock.** Pick a colour or spectrum cycling, make it breathe, set the brightness, or make the dock match the mouse.
 - 🌙 **Battery saver.** Turn the mouse lighting off automatically when the battery is low, or whenever it's not charging.
-- 🎯 **DPI and polling rate.** Edit the 5 DPI stages and choose 125, 500 or 1000 Hz.
+- 🎯 **DPI and polling rate.** Edit up to 5 DPI stages and choose 125, 500 or 1000 Hz.
 - 💾 **Saved on the device.** Lighting, DPI, polling rate and sleep settings are stored on the mouse and dock, so they stay even if you close the app or use another PC.
 - 🪶 **Uses almost nothing.** About 3 MB of memory and practically no CPU. ([Measured below](#resource-usage).)
 - ⌨️ **Keyboard and screen reader friendly.** Works with Tab and the arrow keys, and with Narrator.

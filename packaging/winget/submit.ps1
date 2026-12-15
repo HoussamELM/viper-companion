@@ -59,7 +59,7 @@ PackageName: Viper Companion
 PackageUrl: https://github.com/$repo
 License: MIT
 LicenseUrl: https://github.com/$repo/blob/main/LICENSE
-ShortDescription: Tiny tray app for the Razer Viper Ultimate: battery, time left, lighting, DPI and polling rate, without Synapse.
+ShortDescription: Tiny tray app for the Razer Viper Ultimate that shows battery and time left, and sets lighting, DPI and polling rate without Synapse.
 Description: |-
   Viper Companion shows the Razer Viper Ultimate's battery level in the Windows tray, tells you when it's charging on the dock and how long the battery will last, and lets you change the mouse and dock lighting, DPI stages and polling rate. Settings are saved on the device. Uses about 3 MB of memory and practically no CPU.
 Moniker: viper-companion
@@ -77,7 +77,7 @@ ManifestVersion: 1.6.0
 }
 
 # Write the manifests locally and validate them before uploading.
-$local = Join-Path $PSScriptRoot $Version
+$local = Join-Path ([IO.Path]::GetTempPath()) "winget-$id-$Version"  # short path: winget can't read long ones
 New-Item -ItemType Directory -Force $local | Out-Null
 foreach ($name in $files.Keys) {
     [IO.File]::WriteAllText((Join-Path $local $name), $files[$name].Replace("`r`n", "`n") + "`n")

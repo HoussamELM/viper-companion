@@ -5,7 +5,7 @@
 - **Time left:** the battery card now says how long the battery will last, or when it will be full. The estimate learns from how you use the mouse.
 - **Battery history:** click the battery card for a graph of the last 24 hours or 7 days.
 - **Battery saver:** turn the mouse lighting off when the battery is low, or whenever it's not charging. It comes back by itself when it charges.
-- **Performance tab:** edit the 5 DPI stages (100 to 20,000) and pick the polling rate (125, 500 or 1000 Hz). Saved on the mouse.
+- **Performance tab:** edit your DPI stages (up to 5, from 100 to 20,000) and pick the polling rate (125, 500 or 1000 Hz). Saved on the mouse.
 - **Breathing effect** for the mouse and the dock.
 - **Match:** give the dock the same lighting as the mouse.
 - **Keyboard and screen readers:** Tab, Shift+Tab, Enter, Space and the arrow keys work everywhere, with a focus ring. Narrator and other screen readers can read and use every control.
