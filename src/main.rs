@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 //! Viper Companion: a tiny tray app for the Razer Viper Ultimate.
 
+mod a11y;
 mod config;
 mod flyout;
 mod gfx;
+mod history;
 mod icon;
 mod shots;
 mod theme;
@@ -30,11 +32,12 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use config::Config;
-use flyout::{Hit, Layout, Page, Pref, Prefs, Seg, Swatch, Tween, Ui, LOW_OPTIONS, SLEEP_OPTIONS, SWATCHES};
+use flyout::{Hit, Kind, Layout, Page, Pref, Prefs, Seg, Swatch, Tween, Ui, LOW_OPTIONS, SAVER_OPTIONS, SLEEP_OPTIONS, SWATCHES};
 use gfx::{wide, Canvas};
+use history::{History, Sample};
 use theme::Theme;
-use viper_companion::device::{pct_to_raw, raw_to_pct, Effect, Lighting};
-use worker::{Cmd, Event, Link, State, Target};
+use viper_companion::device::{pct_to_raw, raw_to_pct, Effect, Lighting, DPI_MAX, DPI_MIN, POLL_RATES};
+use worker::{Cmd, Event, Link, Saver, State, Target};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
@@ -53,6 +56,7 @@ const TIMER_TICK: usize = 3;
 const ID_OPEN: usize = 1;
 const ID_SETTINGS: usize = 2;
 const ID_EXIT: usize = 3;
+const ID_BATTERY: usize = 4;
 
 const MAIN_CLASS: &str = "ViperCompanionMain";
 const FLYOUT_CLASS: &str = "ViperCompanionFlyout";
@@ -85,6 +89,88 @@ struct App {
     tip: HWND,
     last_saved_battery: Option<u8>,
     gdip: Option<gfx::Session>,
+    history: History,
+}
+
+impl a11y::Provider for App {
+    fn items(&self) -> Vec<a11y::Item> {
+        let Some(l) = &self.layout else { return Vec::new() };
+        let st = self.shared.lock().unwrap().clone();
+        let v = view(self, &st);
+        flyout::stops(l, &v)
+            .into_iter()
+            .map(|s| {
+                let (role, checked, value) = match s.kind {
+                    Kind::Button => (a11y::ROLE_BUTTON, None, None),
+                    Kind::Toggle(on) => (a11y::ROLE_SWITCH, Some(on), None),
+                    Kind::Slider(v) => (a11y::ROLE_SLIDER, None, Some(v)),
+                    Kind::Group { selected, names } => {
+                        (a11y::ROLE_CHOICE, None, Some(selected.and_then(|i| names.get(i).cloned()).unwrap_or_else(|| "none".into())))
+                    }
+                };
+                a11y::Item { name: s.name, role, checked, value, rect: (s.rect.x, s.rect.y, s.rect.w, s.rect.h) }
+            })
+            .collect()
+    }
+    fn focused(&self) -> Option<usize> {
+        let f = self.ui.focus?;
+        let l = self.layout.as_ref()?;
+        let st = self.shared.lock().unwrap().clone();
+        flyout::stops(l, &view(self, &st)).iter().position(|s| s.hit == f)
+    }
+    fn activate(&mut self, i: usize) {
+        if let Some(h) = stop_hit(self, i) {
+            click(self, h, 0.0);
+        }
+    }
+    fn focus(&mut self, i: usize) {
+        if let Some(h) = stop_hit(self, i) {
+            self.ui.focus = Some(h);
+            redraw(self);
+        }
+    }
+}
+
+fn stop_hit(a: &App, i: usize) -> Option<Hit> {
+    let l = a.layout.as_ref()?;
+    let st = a.shared.lock().unwrap().clone();
+    flyout::stops(l, &view(a, &st)).get(i).map(|s| s.hit)
+}
+
+/// Local time minus UTC, in seconds (for the chart's clock labels).
+fn tz_offset() -> i64 {
+    use windows_sys::Win32::System::Time::*;
+    unsafe {
+        let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        let bias = match GetTimeZoneInformation(&mut tz) {
+            2 => tz.Bias + tz.DaylightBias, // TIME_ZONE_ID_DAYLIGHT
+            _ => tz.Bias + tz.StandardBias,
+        };
+        -(bias as i64) * 60
+    }
+}
+
+fn view<'a>(a: &'a App, st: &'a State) -> flyout::View<'a> {
+    flyout::View {
+        st,
+        ui: &a.ui,
+        th: &a.theme,
+        prefs: a.prefs,
+        now: worker::now_unix(),
+        version: VERSION,
+        history: &a.history.samples,
+        estimate: estimate(a, st),
+        tz: tz_offset(),
+    }
+}
+
+/// Time estimate, only while the reading is live (not while asleep).
+fn estimate(a: &App, st: &State) -> Option<history::Estimate> {
+    if matches!(st.link, Link::Wired | Link::Wireless) && st.battery.is_some() {
+        a.history.estimate()
+    } else {
+        None
+    }
 }
 
 static mut APP: *mut App = null_mut();
@@ -166,6 +252,8 @@ fn save_state(a: &mut App) {
     a.cfg.set("low_threshold", a.prefs.low);
     a.cfg.set("razer_accent", a.prefs.razer_accent as u8);
     a.cfg.set("tray_battery", a.prefs.tray_battery as u8);
+    a.cfg.set("saver", SAVER_OPTIONS.iter().position(|o| *o == a.prefs.saver).unwrap_or(0) as u8);
+    a.cfg.set("match_dock", a.prefs.match_dock as u8);
     a.cfg.save();
 }
 
@@ -283,15 +371,18 @@ fn tray_data(a: &App) -> NOTIFYICONDATAW {
     nid
 }
 
-fn tooltip_text(st: &State) -> String {
+fn tooltip_text(st: &State, est: Option<history::Estimate>) -> String {
+    use history::{human, Estimate};
     let pct = st.battery.map(|p| format!("{p}%")).unwrap_or_else(|| "—".into());
-    let status = match st.link {
-        Link::Absent => return "Viper Ultimate\nNot connected".into(),
-        Link::Asleep => "Asleep",
-        Link::Wired if st.charging => "Charging via cable",
-        Link::Wireless if st.charging => "Charging on dock",
-        Link::Wired => "Wired",
-        Link::Wireless => "On battery",
+    let status = match (st.link, est) {
+        (Link::Absent, _) => return "Viper Ultimate\nNot connected".into(),
+        (Link::Asleep, _) => "Asleep".to_string(),
+        (_, Some(Estimate::Full(s))) if st.charging => format!("Charging · full in {}", human(s)),
+        (Link::Wired, _) if st.charging => "Charging via cable".into(),
+        (Link::Wireless, _) if st.charging => "Charging on dock".into(),
+        (Link::Wired, _) => "Wired".into(),
+        (Link::Wireless, Some(Estimate::Left(s))) => format!("About {} left", human(s)),
+        (Link::Wireless, _) => "On battery".into(),
     };
     format!("Viper Ultimate · {pct}\n{status}")
 }
@@ -337,7 +428,7 @@ fn refresh_tray(a: &mut App) {
             nid.hIcon = new;
         }
     }
-    copy_wstr(&mut nid.szTip, &tooltip_text(&st));
+    copy_wstr(&mut nid.szTip, &tooltip_text(&st, estimate(a, &st)));
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     if a.flyout.is_null() {
         trim_memory();
@@ -364,6 +455,7 @@ fn show_menu(a: &mut App, owner: HWND) {
             AppendMenuW(m, flags, id, t.as_ptr());
         };
         add(MF_STRING, ID_OPEN, "Open");
+        add(MF_STRING, ID_BATTERY, "Battery history");
         add(MF_STRING, ID_SETTINGS, "Settings");
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, ID_EXIT, "Quit Viper Companion");
@@ -379,6 +471,7 @@ fn show_menu(a: &mut App, owner: HWND) {
         match cmd as usize {
             ID_OPEN => show_flyout(a, Page::Home),
             ID_SETTINGS => show_flyout(a, Page::Settings),
+            ID_BATTERY => show_flyout(a, Page::Battery),
             ID_EXIT => {
                 DestroyWindow(a.main);
             }
@@ -421,17 +514,15 @@ fn icon_anchor(a: &App) -> POINT {
 
 fn build_layout(a: &App, scale: f32) -> Layout {
     let st = a.shared.lock().unwrap();
-    flyout::layout(scale, st.dock_present, st.link != Link::Absent, a.ui.synapse)
+    flyout::layout(scale, &st, a.prefs.match_dock, a.ui.synapse, a.ui.tab)
 }
 
 /// Window height: the current page's, or the tallest while sliding between pages.
 fn win_h(a: &App, l: &Layout) -> f32 {
     if !a.ui.page_tw.done() {
-        l.h
-    } else if a.ui.page == Page::Home {
-        l.home_h
+        l.page_h(Page::Home).max(l.page_h(a.ui.sub))
     } else {
-        l.settings_h
+        l.page_h(a.ui.page)
     }
 }
 
@@ -461,8 +552,9 @@ fn show_flyout(a: &mut App, page: Page) {
     let dark = theme::apps_dark();
     a.ui = Ui::new();
     a.ui.synapse = synapse_running();
-    if page == Page::Settings {
-        a.ui.page = Page::Settings;
+    if page != Page::Home {
+        a.ui.page = page;
+        a.ui.sub = page;
         a.ui.page_tw = Tween::idle(1.0);
     }
     let l = build_layout(a, scale);
@@ -555,7 +647,14 @@ fn fit_window(a: &mut App) {
 fn relayout(a: &mut App) {
     let Some(old) = &a.layout else { return };
     let l = build_layout(a, old.s);
-    if l.h != old.h || l.home_h != old.home_h || l.mouse.present != old.mouse.present || l.dock.present != old.dock.present {
+    let changed = l.h != old.h
+        || l.home_h != old.home_h
+        || l.mouse.present != old.mouse.present
+        || l.dock.present != old.dock.present
+        || l.dock.matched != old.dock.matched
+        || l.stages.len() != old.stages.len()
+        || l.sens.h != old.sens.h;
+    if changed {
         a.layout = Some(l);
         fit_window(a);
     }
@@ -596,8 +695,7 @@ fn paint_flyout(a: &mut App, hwnd: HWND) {
             {
                 let c = Canvas::from_pixels(bits as *mut u8, w, h);
                 let st = a.shared.lock().unwrap().clone();
-                let v = flyout::View { st: &st, ui: &a.ui, th: &a.theme, prefs: a.prefs, now: worker::now_unix(), version: VERSION };
-                flyout::paint(&c, l, &v);
+                flyout::paint(&c, l, &view(a, &st));
             }
             BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old);
@@ -620,50 +718,96 @@ fn current_light(a: &App, t: Target) -> Option<Lighting> {
     flyout::light(t, &a.shared.lock().unwrap()).value
 }
 
-fn set_light(a: &mut App, t: Target, effect: Option<Effect>, brightness: Option<u8>) {
+/// A colour in the card's current mode: breathing stays breathing.
+fn in_mode(a: &App, t: Target, rgb: [u8; 3]) -> Effect {
+    match current_light(a, t).map(|l| l.effect) {
+        Some(Effect::Breathing(_)) => Effect::Breathing(rgb),
+        _ => Effect::Static(rgb),
+    }
+}
+
+/// Optimistically update one device's lighting and queue the writes.
+/// Returns whether the light went on/off.
+fn set_light_one(a: &mut App, t: Target, effect: Option<Effect>, brightness: Option<u8>) -> Option<bool> {
     let was_lit = current_light(a, t).map_or(false, |l| l.effect != Effect::Off);
-    {
-        let mut st = a.shared.lock().unwrap();
-        let ls = match t {
-            Target::Mouse => &mut st.mouse_light,
-            Target::Dock => &mut st.dock_light,
-        };
-        let cur = ls.value.unwrap_or(Lighting { effect: Effect::Off, brightness: 255 });
-        let mut next = cur;
-        let mut bump = None;
-        if let Some(e) = effect {
-            next.effect = e;
-            // Picking a colour while the LED is at 0% would look like nothing happened.
-            if e != Effect::Off && cur.brightness == 0 && brightness.is_none() {
-                next.brightness = 255;
-                bump = Some(255);
-            }
-        }
-        if let Some(b) = brightness {
-            next.brightness = b;
-        }
-        if Some(next) == ls.value && bump.is_none() {
-            return;
-        }
-        ls.value = Some(next);
-        ls.busy = true;
-        if let Some(e) = effect {
-            let _ = a.tx.send(Cmd::Effect(t, e));
-        }
-        if let Some(b) = brightness.or(bump) {
-            let _ = a.tx.send(Cmd::Brightness(t, b));
+    let mut st = a.shared.lock().unwrap();
+    if !flyout::enabled(t, &st) {
+        return None;
+    }
+    let ls = match t {
+        Target::Mouse => &mut st.mouse_light,
+        Target::Dock => &mut st.dock_light,
+    };
+    let cur = ls.value.unwrap_or(Lighting { effect: Effect::Off, brightness: 255 });
+    let mut next = cur;
+    let mut bump = None;
+    if let Some(e) = effect {
+        next.effect = e;
+        // Picking a colour while the LED is at 0% would look like nothing happened.
+        if e != Effect::Off && cur.brightness == 0 && brightness.is_none() {
+            next.brightness = 255;
+            bump = Some(255);
         }
     }
-    if let Some(e) = effect {
-        if e != Effect::Off {
-            a.last_on[ti(t)] = e;
-        }
-        let lit = e != Effect::Off;
-        if lit != was_lit {
+    if let Some(b) = brightness {
+        next.brightness = b;
+    }
+    if Some(next) == ls.value && bump.is_none() {
+        return None;
+    }
+    ls.value = Some(next);
+    ls.busy = true;
+    if let Some(e) = effect.filter(|e| Some(*e) != Some(cur.effect) || ls.value.is_none()) {
+        let _ = a.tx.send(Cmd::Effect(t, e));
+    }
+    if let Some(b) = brightness.or(bump).filter(|b| *b != cur.brightness) {
+        let _ = a.tx.send(Cmd::Brightness(t, b));
+    }
+    drop(st);
+    let lit = next.effect != Effect::Off;
+    (lit != was_lit).then_some(lit)
+}
+
+fn set_light(a: &mut App, t: Target, effect: Option<Effect>, brightness: Option<u8>) {
+    let mut targets = vec![t];
+    if t == Target::Mouse && a.prefs.match_dock {
+        targets.push(Target::Dock);
+    }
+    for t in targets {
+        if let Some(lit) = set_light_one(a, t, effect, brightness) {
             a.ui.flip(Hit::Power(t), lit);
             start_frames(a);
         }
+        if let Some(e) = effect.filter(|e| *e != Effect::Off) {
+            a.last_on[ti(t)] = e;
+        }
     }
+    redraw(a);
+}
+
+/// Copy the mouse's lighting to the dock (Match turned on).
+fn mirror_to_dock(a: &mut App) {
+    if let Some(m) = current_light(a, Target::Mouse) {
+        if set_light_one(a, Target::Dock, Some(m.effect), Some(m.brightness)).is_some() {
+            a.ui.flip(Hit::Power(Target::Dock), m.effect != Effect::Off);
+        }
+    }
+}
+
+fn perf(a: &App) -> Option<worker::Perf> {
+    a.shared.lock().unwrap().perf
+}
+
+fn set_dpi(a: &mut App, dpi: u16) {
+    let Some(mut p) = perf(a) else { return };
+    let i = p.stages.active.min(4);
+    let dpi = dpi.clamp(DPI_MIN, DPI_MAX);
+    if p.stages.dpi[i] == dpi {
+        return;
+    }
+    p.stages.dpi[i] = dpi;
+    let _ = a.tx.send(Cmd::Dpi(p.stages));
+    a.shared.lock().unwrap().perf = Some(p);
     redraw(a);
 }
 
@@ -672,11 +816,16 @@ fn apply_drag(a: &mut App, hit: Hit, x: f32) {
     match hit {
         Hit::Hue(t) => {
             let f = flyout::frac(&flyout::card(l, t).hue, x);
-            set_light(a, t, Some(Effect::Static(gfx::hsv(f * 360.0, 1.0, 1.0))), None);
+            let e = in_mode(a, t, gfx::hsv(f * 360.0, 1.0, 1.0));
+            set_light(a, t, Some(e), None);
         }
         Hit::Bright(t) => {
-            let f = flyout::bright_frac(&flyout::card(l, t).bright, x);
+            let f = flyout::pill_frac(&flyout::card(l, t).bright, x);
             set_light(a, t, None, Some(pct_to_raw((f * 100.0).round() as u8)));
+        }
+        Hit::Dpi => {
+            let f = flyout::pill_frac(&l.dpi, x);
+            set_dpi(a, flyout::dpi_from_frac(f));
         }
         _ => {}
     }
@@ -687,7 +836,7 @@ fn click(a: &mut App, h: Hit, x: f32) {
         Hit::Swatch(t, i) => {
             let e = match SWATCHES[i] {
                 Swatch::Spectrum => Effect::Spectrum,
-                Swatch::Color(rgb) => Effect::Static(rgb),
+                Swatch::Color(rgb) => in_mode(a, t, rgb),
             };
             set_light(a, t, Some(e), None);
         }
@@ -704,11 +853,34 @@ fn click(a: &mut App, h: Hit, x: f32) {
                 set_light(a, t, Some(Effect::Off), None);
             }
         }
-        Hit::Hue(_) | Hit::Bright(_) => {
+        Hit::Breathe(t) => {
+            let cur = current_light(a, t).map(|l| l.effect).unwrap_or(Effect::Off);
+            let e = match cur {
+                Effect::Breathing(c) => Effect::Static(c),
+                Effect::Static(c) => Effect::Breathing(c),
+                // Spectrum / off: breathe the last colour used.
+                _ => match a.last_on[ti(t)] {
+                    Effect::Static(c) | Effect::Breathing(c) => Effect::Breathing(c),
+                    _ => Effect::Breathing([0x44, 0xD6, 0x2C]),
+                },
+            };
+            set_light(a, t, Some(e), None);
+        }
+        Hit::Match => {
+            a.prefs.match_dock = !a.prefs.match_dock;
+            if a.prefs.match_dock {
+                mirror_to_dock(a);
+            }
+            save_state(a);
+            relayout(a);
+            start_frames(a);
+        }
+        Hit::Hue(_) | Hit::Bright(_) | Hit::Dpi => {
             a.ui.drag = h;
             unsafe { SetCapture(a.flyout) };
             apply_drag(a, h, x);
         }
+        Hit::BatteryCard => go(a, Page::Battery),
         Hit::Gear => go(a, Page::Settings),
         Hit::Back => go(a, Page::Home),
         Hit::Pref(Pref::Autostart) => {
@@ -725,6 +897,41 @@ fn click(a: &mut App, h: Hit, x: f32) {
         }
         Hit::Seg(seg, i) => {
             match seg {
+                Seg::Tab => {
+                    a.ui.set_tab(i);
+                    relayout(a);
+                    if i == 1 {
+                        // Fresh DPI / polling values from the mouse.
+                        let _ = a.tx.send(Cmd::FlyoutOpen(true));
+                    }
+                    start_frames(a);
+                    return;
+                }
+                Seg::Range => {
+                    a.ui.week = i == 1;
+                    redraw(a);
+                    return;
+                }
+                Seg::Stage => {
+                    if let Some(mut p) = perf(a) {
+                        if i < p.stages.count {
+                            p.stages.active = i;
+                            let _ = a.tx.send(Cmd::Dpi(p.stages));
+                            a.shared.lock().unwrap().perf = Some(p);
+                        }
+                    }
+                    redraw(a);
+                    return;
+                }
+                Seg::Poll => {
+                    let _ = a.tx.send(Cmd::PollRate(POLL_RATES[i]));
+                    redraw(a);
+                    return;
+                }
+                Seg::Saver => {
+                    a.prefs.saver = SAVER_OPTIONS[i];
+                    let _ = a.tx.send(Cmd::Saver(a.prefs.saver));
+                }
                 Seg::Low => {
                     a.prefs.low = LOW_OPTIONS[i];
                     let _ = a.tx.send(Cmd::LowThreshold(a.prefs.low));
@@ -754,6 +961,110 @@ fn click(a: &mut App, h: Hit, x: f32) {
             DestroyWindow(a.main);
         },
         Hit::None => {}
+    }
+}
+
+// ------------------------------------------------------------------ keyboard
+
+/// Tab / Shift+Tab / Enter / Space / arrows. Returns true if handled.
+fn on_key(a: &mut App, vk: u16) -> bool {
+    let Some(l) = &a.layout else { return false };
+    if !a.ui.page_tw.done() {
+        return true;
+    }
+    let st = a.shared.lock().unwrap().clone();
+    let stops = flyout::stops(l, &view(a, &st));
+    if stops.is_empty() {
+        return false;
+    }
+    let cur = a.ui.focus.and_then(|f| stops.iter().position(|s| s.hit == f));
+    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+    let n = stops.len();
+    match vk {
+        VK_TAB => {
+            let next = match (cur, shift) {
+                (None, false) => 0,
+                (None, true) => n - 1,
+                (Some(i), false) => (i + 1) % n,
+                (Some(i), true) => (i + n - 1) % n,
+            };
+            a.ui.focus = Some(stops[next].hit);
+            a.ui.show_focus = true;
+            a11y::notify_focus(a.flyout, next);
+            redraw(a);
+            true
+        }
+        VK_RETURN | VK_SPACE => {
+            let Some(i) = cur else { return false };
+            if matches!(stops[i].kind, Kind::Button | Kind::Toggle(_)) {
+                let h = stops[i].hit;
+                click(a, h, 0.0);
+                after_key(a, i, h);
+            }
+            true
+        }
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+            let Some(i) = cur else { return false };
+            let d: i32 = if vk == VK_LEFT || vk == VK_DOWN { -1 } else { 1 };
+            let h = stops[i].hit;
+            match &stops[i].kind {
+                Kind::Group { selected, names } => {
+                    let k = names.len() as i32;
+                    let j = match selected {
+                        Some(s) => (*s as i32 + d).clamp(0, k - 1),
+                        None => 0,
+                    } as usize;
+                    if Some(j) != *selected {
+                        click(a, h.with_index(j), 0.0);
+                    }
+                }
+                Kind::Slider(_) => nudge(a, h, d),
+                _ => return false,
+            }
+            after_key(a, i, h);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// After a keyboard action: keep focus on the same control (pages may have
+/// changed) and tell screen readers what changed.
+fn after_key(a: &mut App, i: usize, h: Hit) {
+    if a.ui.page_tw.done() {
+        a.ui.focus = Some(h.key());
+        a.ui.show_focus = true;
+        a11y::notify_value(a.flyout, i);
+    } else {
+        // Moved to another page: focus its first control (Back).
+        a.ui.focus = Some(if a.ui.page == Page::Home { Hit::BatteryCard } else { Hit::Back });
+        a.ui.show_focus = true;
+    }
+    redraw(a);
+}
+
+/// Arrow keys / mouse wheel on a slider.
+fn nudge(a: &mut App, h: Hit, d: i32) {
+    match h {
+        Hit::Bright(t) => {
+            if let Some(l) = current_light(a, t) {
+                let np = (raw_to_pct(l.brightness) as i32 + d * 5).clamp(0, 100) as u8;
+                set_light(a, t, None, Some(pct_to_raw(np)));
+            }
+        }
+        Hit::Hue(t) => {
+            let hue = current_light(a, t).and_then(|l| flyout::effect_rgb(l.effect)).map_or(0.0, |c| gfx::to_hsv(c).0);
+            let nh = (hue + 10.0 * d as f32).rem_euclid(360.0);
+            let e = in_mode(a, t, gfx::hsv(nh, 1.0, 1.0));
+            set_light(a, t, Some(e), None);
+        }
+        Hit::Dpi => {
+            if let Some(p) = perf(a) {
+                let cur = p.stages.dpi[p.stages.active.min(4)] as i32;
+                set_dpi(a, (cur + d * 50).clamp(DPI_MIN as i32, DPI_MAX as i32) as u16);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -802,12 +1113,23 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 0;
         }
         WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            if a.ui.page == Page::Settings {
+            if a.ui.page != Page::Home {
                 go(a, Page::Home);
             } else {
                 hide_flyout(a);
             }
             return 0;
+        }
+        WM_KEYDOWN => {
+            if on_key(a, wp as u16) {
+                return 0;
+            }
+        }
+        WM_GETDLGCODE => return 0x0004 | 0x0001 | 0x0002, // DLGC_WANTALLKEYS | WANTARROWS | WANTTAB
+        WM_GETOBJECT => {
+            if let Some(r) = a11y::get_object(hwnd, wp, lp) {
+                return r;
+            }
         }
         WM_TIMER if wp == TIMER_FRAME => {
             if !a.open_tw.done() || a.open_y.0 != a.open_y.1 {
@@ -869,6 +1191,13 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_LBUTTONDOWN => {
             let (x, y) = (lo(lp) as f32, hi(lp) as f32);
             let h = hit_at(a, x, y);
+            if a.ui.show_focus {
+                a.ui.show_focus = false;
+                redraw(a);
+            }
+            if h != Hit::None {
+                a.ui.focus = Some(h.key());
+            }
             click(a, h, x);
             return 0;
         }
@@ -881,12 +1210,9 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 0;
         }
         WM_MOUSEWHEEL => {
-            if let Hit::Bright(t) = a.ui.hover {
-                let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as i32;
-                if let Some(l) = current_light(a, t) {
-                    let np = (raw_to_pct(l.brightness) as i32 + delta.signum() * 5).clamp(0, 100) as u8;
-                    set_light(a, t, None, Some(pct_to_raw(np)));
-                }
+            let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as i32;
+            if let h @ (Hit::Bright(_) | Hit::Dpi | Hit::Hue(_)) = a.ui.hover {
+                nudge(a, h, delta.signum());
             }
             return 0;
         }
@@ -914,10 +1240,14 @@ fn on_state(a: &mut App) {
             Event::Low(p) => notify(a, &format!("Mouse battery low · {p}%"), "Place your Viper Ultimate on the dock to charge it."),
         }
     }
+    let st = a.shared.lock().unwrap().clone();
+    if let (Some(pct), Link::Wired | Link::Wireless) = (st.battery, st.link) {
+        a.history.record(Sample { t: worker::now_unix(), pct, charging: st.charging });
+    }
     refresh_tray(a);
     relayout(a);
     redraw(a);
-    let b = a.shared.lock().unwrap().battery;
+    let b = st.battery;
     if b != a.last_saved_battery {
         a.last_saved_battery = b;
         save_state(a);
@@ -1084,6 +1414,8 @@ fn main() {
         low: cfg.get("low_threshold", 20u8),
         razer_accent: cfg.get("razer_accent", 0u8) != 0,
         tray_battery: cfg.get("tray_battery", 0u8) != 0,
+        saver: SAVER_OPTIONS.get(cfg.get("saver", 0u8) as usize).copied().unwrap_or(Saver::Never),
+        match_dock: cfg.get("match_dock", 0u8) != 0,
     };
     let last_on = [
         effect_from_str(&cfg.get::<String>("mouse_last_on", String::new())).unwrap_or(DEFAULT_ON),
@@ -1113,8 +1445,10 @@ fn main() {
         tip: null_mut(),
         last_saved_battery: None,
         gdip: None,
+        history: History::load(worker::now_unix()),
     });
     unsafe { APP = Box::into_raw(app_box) };
+    a11y::set_provider(unsafe { APP } as *mut dyn a11y::Provider);
     tray_add(app());
 
     let hwnd_val = main as isize;
@@ -1125,6 +1459,7 @@ fn main() {
         }),
     );
     w.low_threshold = prefs.low;
+    w.saver = prefs.saver;
     let worker = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || w.run(rx)).ok();
 
     trim_memory();

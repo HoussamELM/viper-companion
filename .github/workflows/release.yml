@@ -1,0 +1,89 @@
+name: Release
+
+# Push a tag like v1.2.0 to build, (optionally) sign and publish a release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Stage files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/viper-companion.exe out/ViperCompanion.exe
+
+      # Code signing through SignPath Foundation (free for open source).
+      # See docs/signing.md. Once the project is approved, add the
+      # SIGNPATH_API_TOKEN secret and the SIGNPATH_ORGANIZATION_ID variable,
+      # and this step signs ViperCompanion.exe before it is published.
+      - name: Upload unsigned build for signing
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: out/ViperCompanion.exe
+      - name: Sign with SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: viper-companion
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: out
+
+      - name: Zip and checksums
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          Compress-Archive -Path out/ViperCompanion.exe, LICENSE, README.md -DestinationPath "out/ViperCompanion-$v-win-x64.zip"
+          Get-ChildItem out -File | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii out/SHA256SUMS.txt
+          Get-Content out/SHA256SUMS.txt
+
+      - name: Build attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            out/ViperCompanion.exe
+            out/ViperCompanion-*.zip
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag out/ViperCompanion.exe out/ViperCompanion-*.zip out/SHA256SUMS.txt --clobber
+          } else {
+            # Release notes: this version's section of CHANGELOG.md.
+            $v = $tag.TrimStart('v')
+            $m = [regex]::Match((Get-Content CHANGELOG.md -Raw), "(?ms)^## $([regex]::Escape($v))\b[^\n]*\n(.*?)(?=^## |\z)")
+            $notes = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "See CHANGELOG.md." }
+            $notes += "`n`n**Download** ViperCompanion.exe below and double-click it. See the [README](https://github.com/${{ github.repository }}#install) for help."
+            Set-Content -Encoding utf8 notes.md $notes
+            gh release create $tag out/ViperCompanion.exe out/ViperCompanion-*.zip out/SHA256SUMS.txt --title "Viper Companion $v" --notes-file notes.md
+          }

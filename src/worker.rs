@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use viper_companion::device::*;
-use viper_companion::protocol::{Error, VARSTORE};
+use viper_companion::protocol::{Error, NOSTORE, VARSTORE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -26,7 +26,30 @@ pub enum Cmd {
     IdleTime(u16),
     /// Display off / on: stop all polling while nobody can see the result.
     Pause(bool),
+    Dpi(DpiStages),
+    PollRate(u16),
+    /// When to switch the mouse lighting off to save battery.
+    Saver(Saver),
     Quit,
+}
+
+/// Battery saver for the mouse lighting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Saver {
+    /// Lighting always follows your settings.
+    Never,
+    /// Off while the battery is at or below the low-battery level.
+    Low,
+    /// Only lit while charging (on the dock or by cable).
+    Charging,
+}
+
+/// Sensor settings read from the mouse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Perf {
+    pub stages: DpiStages,
+    /// Hz; 0 if unknown.
+    pub poll_hz: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +90,11 @@ pub struct State {
     pub mouse_light: LightState,
     pub dock_present: bool,
     pub dock_light: LightState,
+    pub perf: Option<Perf>,
+    /// DPI / polling-rate change waiting for the mouse to wake.
+    pub perf_pending: bool,
+    /// The mouse lighting is currently switched off by the battery saver.
+    pub saver_active: bool,
     pub events: Vec<Event>,
     pub error: Option<String>,
 }
@@ -83,6 +111,9 @@ impl State {
             mouse_light: LightState::default(),
             dock_present: false,
             dock_light: LightState::default(),
+            perf: None,
+            perf_pending: false,
+            saver_active: false,
             events: Vec::new(),
             error: None,
         }
@@ -107,6 +138,12 @@ pub struct Worker {
     want_idle: Option<u16>,
     /// The idle time was read from the mouse this session (the cached value may be stale).
     idle_known: bool,
+    perf_known: bool,
+    want_dpi: Option<DpiStages>,
+    want_poll: Option<u16>,
+    pub saver: Saver,
+    /// What the battery saver last applied to the mouse (None = unknown).
+    saver_applied: Option<bool>,
     low_warned: u8,
     full_warned: bool,
     was_charging: Option<bool>,
@@ -128,6 +165,11 @@ impl Worker {
             paused: false,
             want_idle: None,
             idle_known: false,
+            perf_known: false,
+            want_dpi: None,
+            want_poll: None,
+            saver: Saver::Never,
+            saver_applied: None,
             low_warned: 101,
             full_warned: false,
             was_charging: None,
@@ -183,6 +225,26 @@ impl Worker {
                             self.idle_known = true;
                             self.edit(|s| s.idle_secs = Some(t.clamp(60, 900)));
                         }
+                        Cmd::Dpi(st) => {
+                            self.want_dpi = Some(st);
+                            self.edit(|s| {
+                                if let Some(p) = &mut s.perf {
+                                    p.stages = st;
+                                }
+                            });
+                        }
+                        Cmd::PollRate(hz) => {
+                            self.want_poll = Some(hz);
+                            self.edit(|s| {
+                                if let Some(p) = &mut s.perf {
+                                    p.poll_hz = hz;
+                                }
+                            });
+                        }
+                        Cmd::Saver(v) => {
+                            self.saver = v;
+                            refresh = true;
+                        }
                         Cmd::Pause(p) => {
                             self.paused = p;
                             refresh = !p;
@@ -194,11 +256,13 @@ impl Worker {
                                 refresh = true;
                                 self.mouse_light_known = false;
                                 self.dock_light_known = false;
+                                self.perf_known = false;
                             }
                         }
                     }
                 }
                 self.apply_lighting();
+                self.apply_perf();
             }
             let due = next.map_or(false, |t| Instant::now() >= t);
             if (refresh || due) && !self.paused {
@@ -292,15 +356,30 @@ impl Worker {
                     });
                     changed = true;
                     if !self.mouse_light_known {
-                        if let Ok(l) = m.lighting() {
+                        if let Ok(mut l) = m.lighting() {
                             self.mouse_light_known = true;
+                            let saving = self.saver_applied == Some(true);
                             self.edit(|s| {
                                 if !s.mouse_light.pending && !s.mouse_light.busy {
+                                    // While the saver holds the LED at 0, keep showing
+                                    // the user's own brightness.
+                                    if saving {
+                                        if let Some(v) = s.mouse_light.value {
+                                            l.brightness = v.brightness;
+                                        }
+                                    }
                                     s.mouse_light.value = Some(l)
                                 }
                             });
                         }
                     }
+                    if !self.perf_known && self.want_dpi.is_none() && self.want_poll.is_none() {
+                        if let (Ok(stages), Ok(poll_hz)) = (m.dpi_stages(), m.polling_rate()) {
+                            self.perf_known = true;
+                            self.edit(|s| s.perf = Some(Perf { stages, poll_hz }));
+                        }
+                    }
+                    self.apply_saver(&m, pct, charging);
                 }
                 Err(Error::Io) => {
                     lost = true;
@@ -309,6 +388,8 @@ impl Worker {
                 }
                 Err(_) => {
                     // Receiver present but mouse asleep / off / out of range.
+                    // A sleeping mouse may drop volatile settings: re-apply on wake.
+                    self.saver_applied = None;
                     self.edit(|s| {
                         s.link = Link::Asleep;
                         s.charging = false;
@@ -345,7 +426,54 @@ impl Worker {
         }
 
         self.apply_lighting();
+        self.apply_perf();
         if changed {
+            (self.notify)();
+        }
+    }
+
+    /// Battery saver: hold the mouse LED at 0 (volatile, so the brightness
+    /// saved on the mouse is untouched) while the chosen condition holds.
+    fn apply_saver(&mut self, m: &Device, pct: u8, charging: bool) {
+        let want = match self.saver {
+            Saver::Never => false,
+            Saver::Low => !charging && pct <= self.low_threshold,
+            Saver::Charging => !charging,
+        };
+        if self.saver_applied == Some(want) || (self.saver_applied.is_none() && !want && self.saver == Saver::Never) {
+            self.saver_applied = Some(want);
+            self.edit(|s| s.saver_active = want);
+            return;
+        }
+        let user = self.shared.lock().unwrap().mouse_light.value.map_or(255, |l| l.brightness);
+        if m.set_brightness(if want { 0 } else { user }, NOSTORE).is_ok() {
+            self.saver_applied = Some(want);
+            self.edit(|s| s.saver_active = want);
+        }
+    }
+
+    /// Push DPI / polling-rate changes (saved on the mouse).
+    fn apply_perf(&mut self) {
+        if self.want_dpi.is_none() && self.want_poll.is_none() {
+            return;
+        }
+        if let Some(m) = &self.mouse {
+            if let Some(st) = self.want_dpi {
+                if m.set_dpi_stages(&st).is_ok() {
+                    self.want_dpi = None;
+                }
+            }
+            if let Some(hz) = self.want_poll {
+                if m.set_polling_rate(hz).is_ok() {
+                    self.want_poll = None;
+                }
+            }
+        }
+        let pending = self.want_dpi.is_some() || self.want_poll.is_some();
+        let mut s = self.shared.lock().unwrap();
+        if s.perf_pending != pending {
+            s.perf_pending = pending;
+            drop(s);
             (self.notify)();
         }
     }
@@ -404,6 +532,10 @@ impl Worker {
                 if let Some(b) = want.1 {
                     if d.set_brightness(b, VARSTORE).is_ok() {
                         want.1 = None;
+                        // Saver active: the new level is saved, but keep the LED dark.
+                        if target == Target::Mouse && self.saver_applied == Some(true) {
+                            let _ = d.set_brightness(0, NOSTORE);
+                        }
                     }
                 }
             }

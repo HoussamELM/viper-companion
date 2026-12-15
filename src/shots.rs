@@ -4,10 +4,11 @@
 
 use crate::flyout::{self, Page, Prefs, Tween, Ui};
 use crate::gfx::*;
+use crate::history::{History, Sample};
 use crate::icon;
 use crate::theme::Theme;
-use crate::worker::{LightState, Link, State};
-use viper_companion::device::{pct_to_raw, Effect, Lighting};
+use crate::worker::{LightState, Link, Perf, Saver, State};
+use viper_companion::device::{pct_to_raw, DpiStages, Effect, Lighting};
 
 const S: f32 = 2.0; // render at 200% for crisp images
 const MARGIN: f32 = 56.0;
@@ -25,7 +26,39 @@ fn sample_state() -> State {
     };
     st.dock_present = true;
     st.dock_light = LightState { value: Some(Lighting { effect: Effect::Spectrum, brightness: pct_to_raw(45) }), ..Default::default() };
+    st.perf = Some(Perf { stages: DpiStages { active: 1, count: 5, dpi: [400, 800, 1600, 3200, 6400] }, poll_hz: 1000 });
     st
+}
+
+/// A made-up but realistic week: used during the day, PC off at night,
+/// docked when it gets low.
+fn sample_history(now: u64, tz: i64) -> History {
+    let mut h = History::empty();
+    let step = 1800;
+    let mut t = now - crate::history::WEEK;
+    let mut pct = 50.0f32;
+    let mut charging = false;
+    while t <= now {
+        let hour = ((t as i64 + tz).rem_euclid(86400)) / 3600;
+        if (1..8).contains(&hour) {
+            pct -= 0.05; // asleep overnight
+        } else {
+            if charging {
+                pct = (pct + 15.0).min(100.0);
+                if pct >= 100.0 {
+                    charging = false;
+                }
+            } else {
+                pct -= 0.7;
+                if pct < 18.0 {
+                    charging = true;
+                }
+            }
+            h.samples.push(Sample { t, pct: pct.round() as u8, charging });
+        }
+        t += step;
+    }
+    h
 }
 
 fn theme_for(dark: bool) -> Theme {
@@ -50,18 +83,30 @@ fn wallpaper(c: &Canvas, w: f32, h: f32, dark: bool) {
 }
 
 /// One screenshot: wallpaper, taskbar with the tray icon, flyout above it.
-fn shot(path: &str, dark: bool, page: Page, st: &State) {
+fn shot(path: &str, dark: bool, page: Page, tab: usize, week: bool, st: &State, hist: &History, tz: i64) {
     let th = theme_for(dark);
-    let prefs = Prefs { autostart: true, notifications: true, low: 20, razer_accent: false, tray_battery: false };
-    let l = flyout::layout(S, st.dock_present, st.link != Link::Absent, false);
+    let prefs = Prefs {
+        autostart: true,
+        notifications: true,
+        low: 20,
+        razer_accent: false,
+        tray_battery: false,
+        saver: Saver::Low,
+        match_dock: false,
+    };
+    let l = flyout::layout(S, st, prefs.match_dock, false, tab);
     let mut ui = Ui::new();
     ui.ring_tw = Tween::idle(1.0);
-    if page == Page::Settings {
-        ui.page = Page::Settings;
+    ui.tab = tab;
+    ui.tab_tw = Tween::idle(tab as f32);
+    ui.week = week;
+    if page != Page::Home {
+        ui.page = page;
+        ui.sub = page;
         ui.page_tw = Tween::idle(1.0);
     }
 
-    let (fw, fh) = (l.w, if page == Page::Settings { l.settings_h } else { l.home_h });
+    let (fw, fh) = (l.w, l.page_h(page));
     let w = fw + 2.0 * MARGIN * S;
     let h = fh + MARGIN * S + 12.0 * S + TASKBAR * S;
     let c = Canvas::new_bitmap(w as i32, h as i32);
@@ -74,7 +119,17 @@ fn shot(path: &str, dark: bool, page: Page, st: &State) {
     c.fill_round(fx, fy, fw, fh, r, if dark { 0xE6_202020 } else { 0xE0_F3F3F3 });
     c.stroke_round(fx + 0.5, fy + 0.5, fw - 1.0, fh - 1.0, r, S, if dark { 0x40_FFFFFF } else { 0x1A_000000 });
     let ui_canvas = Canvas::new_bitmap(fw as i32, fh as i32);
-    let v = flyout::View { st, ui: &ui, th: &th, prefs, now: crate::worker::now_unix(), version: crate::VERSION };
+    let v = flyout::View {
+        st,
+        ui: &ui,
+        th: &th,
+        prefs,
+        now: crate::worker::now_unix(),
+        version: crate::VERSION,
+        history: &hist.samples,
+        estimate: hist.estimate(),
+        tz,
+    };
     flyout::paint(&ui_canvas, &l, &v);
     c.draw_canvas(&ui_canvas, fx, fy);
 
@@ -143,10 +198,22 @@ fn icons_strip(path: &str) {
 pub fn render_all(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
     let _g = session();
-    let st = sample_state();
-    shot(&format!("{dir}/home-dark.png"), true, Page::Home, &st);
-    shot(&format!("{dir}/home-light.png"), false, Page::Home, &st);
-    shot(&format!("{dir}/settings-dark.png"), true, Page::Settings, &st);
-    shot(&format!("{dir}/settings-light.png"), false, Page::Settings, &st);
+    let tz = 3600; // fixed so the images don't depend on this PC
+    let now = crate::worker::now_unix();
+    let hist = sample_history(now, tz);
+    let mut st = sample_state();
+    if let Some(last) = hist.samples.last() {
+        st.battery = Some(last.pct);
+        st.charging = last.charging;
+    }
+    for (name, page, tab, week) in [
+        ("home", Page::Home, 0, false),
+        ("performance", Page::Home, 1, false),
+        ("battery", Page::Battery, 0, true),
+        ("settings", Page::Settings, 0, false),
+    ] {
+        shot(&format!("{dir}/{name}-dark.png"), true, page, tab, week, &st, &hist, tz);
+        shot(&format!("{dir}/{name}-light.png"), false, page, tab, week, &st, &hist, tz);
+    }
     icons_strip(&format!("{dir}/tray-icons.png"));
 }

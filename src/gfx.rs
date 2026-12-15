@@ -312,6 +312,15 @@ impl Canvas {
         });
     }
 
+    /// Connected line with round joins (for charts).
+    pub fn polyline(&self, pts: &[(f32, f32)], width: f32, c: u32) {
+        let v: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+        self.with_pen(c, width, |p| unsafe {
+            GdipSetPenLineJoin(p, LineJoinRound);
+            GdipDrawLines(self.g, p, v.as_ptr(), v.len() as i32);
+        });
+    }
+
     pub fn polygon(&self, pts: &[(f32, f32)], c: u32) {
         let v: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
         self.with_brush(c, |b| unsafe {
