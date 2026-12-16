@@ -167,7 +167,7 @@ fn view<'a>(a: &'a App, st: &'a State) -> flyout::View<'a> {
 /// Time estimate, only while the reading is live (not while asleep).
 fn estimate(a: &App, st: &State) -> Option<history::Estimate> {
     if matches!(st.link, Link::Wired | Link::Wireless) && st.battery.is_some() {
-        a.history.estimate()
+        a.history.estimate(worker::now_unix())
     } else {
         None
     }

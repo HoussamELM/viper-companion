@@ -58,6 +58,7 @@ fn sample_history(now: u64, tz: i64) -> History {
         }
         t += step;
     }
+    h.relearn();
     h
 }
 
@@ -127,7 +128,7 @@ fn shot(path: &str, dark: bool, page: Page, tab: usize, week: bool, st: &State, 
         now: crate::worker::now_unix(),
         version: crate::VERSION,
         history: &hist.samples,
-        estimate: hist.estimate(),
+        estimate: hist.estimate(hist.samples.last().map_or(0, |s| s.t)),
         tz,
     };
     flyout::paint(&ui_canvas, &l, &v);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1 (2026-12-16)
+
+- **Smarter time to full:** learns how fast your mouse charges at each level, including the slower last 20%, instead of drawing a straight line. It shows as soon as you dock the mouse once it has learned, adjusts when a charge runs faster or slower than usual, and keeps up as the battery ages. Until it has seen enough, it says *Learning how fast it charges* instead of guessing.
+
 ## 1.1.0 (2026-12-15)
 
 - **Time left:** the battery card now says how long the battery will last, or when it will be full. The estimate learns from how you use the mouse.

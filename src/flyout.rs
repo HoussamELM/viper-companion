@@ -1344,6 +1344,7 @@ fn paint_battery_page(c: &Canvas, l: &Layout, v: &View) {
         Some(Estimate::Left(secs)) => (format!("About {} left", history::human(secs)), "Based on how you've been using it"),
         Some(Estimate::Full(secs)) => (format!("Full in about {}", history::human(secs)), "Charging"),
         Some(Estimate::Charged) => ("Fully charged".to_string(), "Ready to go"),
+        None if v.st.charging => ("Charging".to_string(), "Learning how fast it charges"),
         None => ("Estimating…".to_string(), "Needs a bit more use to learn"),
     };
     c.text(&title, r.x + 16.0 * s, r.y + 10.0 * s, 200.0 * s, 22.0 * s, 14.0 * s, Font::TextSemibold, th.text, Align::Left);

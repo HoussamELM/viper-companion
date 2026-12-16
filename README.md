@@ -73,6 +73,7 @@ The mouse has to be awake to read or change these. If it's asleep, move it.
 </div>
 
 - **Time left** appears after the app has seen the battery drop for a while (about 45 minutes of use the first time). Until then it shows *Estimating…*.
+- **Time to full** appears once the app has watched the mouse charge through the levels still to go. Usually that's after the first full charge, and from then on it shows up the moment you dock the mouse. It knows the last 20% charges slower, adjusts if this charge is faster or slower than usual (cable instead of dock, for example), and keeps learning as the battery ages. Until then it says *Learning how fast it charges*.
 - **The graph** shows the level over the last 24 hours or 7 days. Blue is on battery, green is charging, and gaps are times the PC was off or the mouse wasn't around.
 - **Lights off:** *When low* turns the mouse lighting off at your low battery level. *On battery* keeps it off unless the mouse is charging. Your lighting comes back by itself when it charges.
 - **Low battery alert:** the level for the warning (10–30%). You get a second warning at half that level.
@@ -130,7 +131,7 @@ Razer Synapse is probably running. It controls the same lighting and can overrid
 No. The app makes no network connections. The *GitHub* button just opens this page in your browser. Battery history stays on your PC.
 
 **Where are my settings stored?**
-Lighting, DPI, polling rate and auto sleep are stored on the devices. App preferences are in `%APPDATA%\ViperCompanion\settings.ini`, and battery history in `%APPDATA%\ViperCompanion\battery.csv`.
+Lighting, DPI, polling rate and auto sleep are stored on the devices. App preferences are in `%APPDATA%\ViperCompanion\settings.ini`, battery history in `%APPDATA%\ViperCompanion\battery.csv`, and the learned charging speed in `charge.csv` next to it.
 
 ## Build it yourself
 
@@ -153,7 +154,7 @@ The whole app is written in Rust and talks to Windows directly, with no framewor
 | --- | --- |
 | `src/hid.rs`, `src/protocol.rs`, `src/device.rs` | Talks to the mouse and dock over USB HID, using the Razer protocol |
 | `src/worker.rs` | Background thread: reads the battery, applies lighting, DPI and battery saver, sends alerts |
-| `src/history.rs` | Battery history and the time-left estimate |
+| `src/history.rs` | Battery history, time left, and the learned charge curve for time to full |
 | `src/flyout.rs` | Draws the panel and handles clicks, keys and animations |
 | `src/a11y.rs` | Describes the panel's controls to screen readers |
 | `src/main.rs` | Tray icon, windows, settings and Windows integration |
